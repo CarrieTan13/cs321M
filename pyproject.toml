@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "labos"
+version = "0.1.0"
+description = "Aggregation in AI lab automation evaluation: a simulation-based pre-deployment study."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Lezhi (Carrie) Tan" },
+    { name = "Luna Lyu" },
+]
+license = { text = "MIT" }
+
+[tool.setuptools.packages.find]
+include = ["labos*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-ra --strict-markers"
+markers = [
+    "slow: tests that take more than ~5 seconds (deselect with '-m \"not slow\"')",
+]

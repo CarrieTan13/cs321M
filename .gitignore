@@ -1,0 +1,63 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.eggs/
+*.egg-info/
+
+# ---- Test / coverage ----
+.pytest_cache/
+pytest-cache-files-*/
+.coverage
+.coverage.*
+htmlcov/
+
+# ---- Editors / OS ----
+.ipynb_checkpoints/
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# ---- LaTeX build artefacts (keep .tex, .bib, .sty, .pdf only) ----
+report/*.aux
+report/*.log
+report/*.bbl
+report/*.blg
+report/*.fdb_latexmk
+report/*.fls
+report/*.out
+report/*.toc
+report/*.synctex.gz
+report/p1.log
+report/p2.log
+report/p3.log
+report/tmp*.tmp
+report/out/
+
+# ---- Data ----
+# NIH ChestX-ray14 images and labels are too large for GitHub; users
+# should download them from https://nihcc.app.box.com/v/ChestXray-NIHCC
+data/images/
+data/nih_labels.csv
+data/*.tar.gz
+data/*.zip
+
+# ---- Results: drop the empty placeholder CSVs from earlier iterations.
+results/e1_sample_efficiency_quickstart.csv
+results/e2_stepwise_vs_whole_quickstart.csv
+results/e3_tradeoff_detection_quickstart.csv
+results/e4_calibration_quickstart.csv
+results/e5_benchmark_irt_quickstart.csv
+
+# ---- Figures: drop stale draft variants and the unused E1 sample-efficiency figure.
+figures/draft/
+figures/fig_e1_sample_efficiency.*
+
+# ---- Misc ----
+*.log

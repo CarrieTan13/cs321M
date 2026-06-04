@@ -1,0 +1,794 @@
+\documentclass{article}
+
+\usepackage[final,main]{neurips_2026}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+
+\graphicspath{{../figures/}}
+
+% Replace the URL below with the actual GitHub repository URL once it is up.
+\newcommand{\coderepo}{https://github.com/YOUR-USERNAME/YOUR-REPO}
+
+\title{Signal-Detection IRT for AI Evaluation\\on Success-vs-Multi-Failure Tasks\thanks{Code: \url{\coderepo}. \quad AI use disclosure: Claude (Anthropic) assisted with LaTeX editing, prose tightening, and code scaffolding; the research idea, model design, experiments, and analyses are the authors' own.}}
+
+\author{
+  Luna Lyu \\
+  ICME, Stanford University 
+  \AND 
+  Lezhi (Carrie) Tan \\
+  MS\&E, Stanford University 
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A recurring class of AI evaluation tasks has an asymmetric label
+structure: a privileged ``success'' class and a heterogeneous set of
+failure subtypes that can co-occur within a single input --- multi-label
+chest-x-ray diagnosis, multimodal hallucination probes, and lab-automation
+error detection are all of this form. Standard metrics on such tasks
+(accuracy, macro/per-class F1) conflate detection ability with decision
+criterion and depend on benchmark prevalence in ways that mislead model
+selection. We develop a hierarchical signal-detection-theory item-response
+model (SDT--IRT) that decomposes per-subtype detection ability into a
+model-level scalar plus a subtype-specific deviation, separates that
+ability from a per-model criterion, and adds a per-model cascade
+parameter capturing over-flagging when an unrelated subtype is present.
+The three families form a nested sequence M1$\subset$M2$\subset$M3, and
+we use predictive model comparison to decide which family the data
+support. Four simulation studies calibrate the model, and an external
+fit to real predictions from eight TorchXrayVision classifiers over 676
+NIH~ChestX-ray14 images decisively supports the cascade family and
+yields a per-model diagnostic not visible in F1. The analysis implies a
+concrete data-collection protocol for a planned VLM lab-automation
+benchmark.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+A growing fraction of AI evaluation problems share an asymmetric label
+structure that the standard classification benchmark machinery handles
+poorly. There is a single distinguished ``success'' class --- the input
+is normal, clean, or correct --- and a heterogeneous set of failure
+subtypes, each carrying its own meaning, intrinsic difficulty, and
+operational cost. Multiple failure subtypes can co-occur in a single
+input. The evaluator wants to know not only \emph{whether} the input
+deviates from success, but \emph{which} subtypes it exhibits. Two
+running examples illustrate why this matters in practice.
+
+\paragraph{Example~1 (action recognition for lab automation).}
+A vision--language agent monitoring a wet-lab procedure must decide,
+for each of several plausible error subtypes --- cap left open,
+contamination, mis-pipetting, vortex switched off, dropped tube,
+thermal-cycler malfunction --- whether the operation in the video
+exhibits that error~\citep{lan2025autobio, boiko2023autonomous,
+bran2024chemistry, darvish2025organa}. Subtypes co-occur (a dropped
+tube often produces contamination), differ in difficulty by an order
+of magnitude (``tube dropped'' is visually obvious; an inactive
+vortex is not), and a single false positive on any subtype blocks
+the downstream protocol step. A single aggregate score cannot tell
+the lab manager which agent is best on which subtype, nor whether an
+agent is artificially boosted because it flags everything.
+
+\paragraph{Example~2 (multi-label chest-x-ray diagnosis).}
+NIH~ChestX-ray14~\citep{wang2017chestxray} labels each chest
+radiograph with up to 14 thoracic disease subtypes plus a privileged
+``No Finding'' class. Roughly $54\%$ of the images are clean; of the
+rest, most carry exactly one finding and a non-trivial fraction
+carry two or more co-occurring diseases. A diagnostic model must
+emit a per-disease flag, and the dominant clinical concern is that
+a model will systematically over-flag --- one disease serving as a
+cue for an unrelated one --- which a per-class F1 number cannot
+distinguish from genuine uncertainty. The same structure recurs in
+multimodal-LLM object hallucination
+benchmarks~\citep{pope2023, hallueval2023, halevall2024}.
+
+The conventional reporting practice for such tasks is to threshold
+per-subtype scores at $0.5$ and report per-class precision/recall/F1
+and a macro-average. Doing only this is structurally unsatisfying
+for three reasons that recur across the application areas above.
+\emph{F1 confounds detection ability with decision criterion}: two
+models with identical underlying ability but different operating
+points (one cautious, one aggressive) receive different F1, and the
+ranking can invert under a criterion shift. \emph{F1 depends on
+prevalence}: the benchmark's mixture of clean and faulty inputs
+fixes a particular F1 that is generally not the F1 the practitioner
+will see at deployment. And \emph{macro-F1 treats subtypes
+symmetrically}, which is a poor fit when subtype difficulty varies
+by an order of magnitude (``tube dropped'' is visually obvious; an
+inactive vortex with the right tube placement is not). These
+shortcomings have been raised in the medical-imaging
+literature~\citep{esmii2025guidelines} and in IRT-style work on NLP
+benchmarks~\citep{lalor2016irt, autoIRT2024, springer2025irt}, but
+no model in current use simultaneously addresses all three.
+
+We propose to model the response process directly with a hierarchical
+multidimensional item-response theory whose likelihood follows
+signal-detection theory rather than accuracy. The model has three
+parameter families, added in a nested sequence so that each can be
+tested incrementally against the data. A per-subtype \emph{detection
+ability} $\theta^{\text{det}}_{m,c} = \alpha_m + \delta_{m,c}$ for
+model $m$ on subtype $c$, decomposed hierarchically into a model-level
+scalar and a subtype-specific deviation, gives partial pooling across
+subtypes (the version most useful when per-subtype data is scarce). A
+per-model scalar \emph{criterion} $\theta^{\text{crit}}_m$, applied
+symmetrically to positives and negatives, separates detection ability
+from operating point. And a per-model \emph{cascade} parameter
+$\Delta_m$ captures a phenomenon previously observed but, to our
+knowledge, never quantified parametrically: the tendency to false-flag
+subtype $c$ when some \emph{other} subtype is actually present in the
+same input. This last family requires a multi-failure stratum in the
+benchmark.
+
+The same task structure suggests a particular dataset design. We
+organize items into three strata: Stratum~A contains clean
+(success-class) items, Stratum~B contains items with exactly one
+failure subtype, and Stratum~C contains items with multiple
+co-occurring failure subtypes. Stratum A alone supports clean-pool
+false-positive estimation; Strata~A and~B together support per-subtype
+recall and the criterion family; Stratum~C is necessary to identify
+cascade. We show that this stratification serves three operational
+questions of practical interest (any failure? which failure? per-subtype
+detection?) with a shared annotation budget, and we derive sample-size
+targets for each stratum from the simulation experiments.
+
+\textbf{Contributions.}
+\begin{itemize}
+\item A hierarchical SDT--IRT model for success-vs-multi-failure
+evaluation, presented as a nested sequence M1 (hierarchical multidim
+2PL on accuracy), M2 (M1 plus per-model criterion, signal-detection
+likelihood), and M3 (M2 plus per-model cascade), each adding one
+parameter family for one named purpose (\S\ref{sec:model}).
+\item Four simulation experiments calibrating the model: F1's prevalence
+dependence (E1), F1's criterion confound (E2), per-subtype sample-size
+scaling (E3), and cascade detection power as a function of multi-error
+pool size (E4), with a synthesis of how the A/B/C budget allocation
+shapes the SDT--IRT estimates (\S\ref{sec:sim}).
+\item An external validation of the full pipeline on real predictions
+from eight TorchXrayVision classifiers across 676 NIH~ChestX-ray14
+images, with WAIC-based model selection across the three nested variants
+and a per-model cascade leaderboard not visible in empirical F1
+(\S\ref{sec:chestxray}).
+\item A concrete data-collection protocol for a planned VLM
+laboratory-automation error-detection benchmark
+(\S\ref{sec:protocol}).
+\end{itemize}
+
+\section{Background and Related Work}
+\label{sec:background}
+
+\paragraph{Signal detection and item response theory for AI evaluation.}
+Signal-detection theory (SDT) treats a binary classifier as a decision
+made by sampling a latent score and thresholding it at a criterion,
+decoupling discriminability ($d'$, our $\theta^{\text{det}}$) from the
+criterion. Medical-imaging AI evaluation has long favoured
+reporting sensitivity, specificity, NPV, and PPV separately rather than
+collapsing them into a single number~\citep{esmii2025guidelines}, and
+follows up with ROC analysis to choose an operating point. Item
+response theory (IRT)~\citep{rasch1960probabilistic} models test-taker
+ability and item difficulty jointly from binary response data, and has
+been applied to NLP benchmarks to characterise item difficulty and
+model ability~\citep{lalor2016irt, autoIRT2024, springer2025irt}. These
+IRT approaches model per-item \emph{accuracy} as Bernoulli, which lumps
+true positives, true negatives, false positives, and false negatives
+together and so hides the criterion. The combination of hierarchical
+SDT and IRT exists in psychometrics for forced-choice personality
+testing~\citep{brown2018thurstonian} and is examined as a limiting case
+in educational testing~\citep{demars2010sdt}, but has not, to our
+knowledge, been applied to classifier evaluation, and neither tradition
+includes a cross-context cascade parameter. Our likelihood is the
+natural multi-subtype generalisation of the medical-imaging convention,
+with hierarchical pooling over models and subtypes added.
+
+\paragraph{Multi-subtype evaluation in computer vision.}
+POPE and successor benchmarks~\citep{pope2023, sun2023mmhalbench,
+guan2023hallusionbench, wang2023amber, halevall2024} probe multimodal
+LLMs with binary existence questions and document a structural
+``yes-bias'': models flag objects that are not in the image at a higher
+rate than they miss objects that are. This phenomenon is a special case
+of cascade hallucination, but the benchmarks rarely delineate clean
+negatives from negatives in which some other probed object \emph{is}
+present, and the bias is typically reported as a single aggregate rate
+rather than as a per-model parameter. Object detection adopts the same
+per-class aggregation pattern: mAP averages per-class average precision
+across classes and IoU thresholds~\citep{coco2014, cocoapi}, sharing
+macro-F1's prevalence dependence and class-balance issues. The
+``clean vs.\ other-class-present'' distinction we use to identify
+cascade has no widely-used CV analogue.
+
+\paragraph{Evaluation infrastructure for biomedical lab automation.}
+Autonomous wet-lab agents combining LLMs with chemistry
+tools~\citep{boiko2023autonomous, bran2024chemistry} and robotic
+manipulation~\citep{darvish2025organa} are entering real
+pipelines; \citet{lan2025autobio} provides a simulated benchmark for
+the planning side. Evaluation of the perception
+component --- a VLM identifying whether a laboratory operation was
+performed correctly --- requires the multi-failure machinery developed
+here, since each operation has a small, structured set of error modes
+that can co-occur.
+
+\section{Task Structure and Operational Questions}
+\label{sec:framework}
+
+A success-vs-multi-failure benchmark consists of $I$ items.
+Each item~$i$ has a ground-truth \emph{error set} $Y_i \subseteq \{1,
+\dots, C\}$ indicating which of $C$ failure subtypes are present;
+$Y_i = \emptyset$ encodes the success class. Each model $m$ emits one
+binary flag $y_{m,i,c} \in \{0,1\}$ per subtype per item; the response
+tensor is $(M \times I \times C)$. We organize items into three
+strata:
+
+\begin{description}
+\item[Stratum A (clean):] $Y_i = \emptyset$. No failure present.
+\item[Stratum B (single failure):] $|Y_i| = 1$. Exactly one subtype.
+\item[Stratum C (multi-failure):] $|Y_i| \ge 2$. Two or more subtypes co-occur.
+\end{description}
+
+The stratification was chosen because three operational questions of
+practical interest --- ``does the model detect any failure at all?''
+(\textbf{Q1}), ``conditional on flagging, does it identify the correct
+subtype?'' (\textbf{Q2}), and ``per subtype, how well does it detect
+that subtype against a realistic negative pool?'' (\textbf{Q3}) ---
+require different splits of the data:
+
+\begin{itemize}
+\item \textbf{Q1} compares the model's ``any flag'' (logical OR across
+$c$) against the indicator $|Y_i| > 0$; positives are
+$B \cup C$, negatives are $A$.
+\item \textbf{Q2} restricts to items in which the model flags at least
+one subtype, then tabulates a $C \times C$ confusion matrix from the
+per-subtype flags.
+\item \textbf{Q3} fixes a subtype $c$ and splits the data into
+positives ($c \in Y_i$, drawn from Strata~B and~C), \emph{clean
+negatives} ($Y_i = \emptyset$, drawn from~A), and \emph{other-error
+negatives} ($Y_i \ne \emptyset$ but $c \notin Y_i$, drawn from~C and
+the rest of~B).
+\end{itemize}
+
+The Q3 split is essential for identifying cascade. ``Negative for
+subtype~$c$'' is realistically a mixture of clean inputs and inputs
+that contain some unrelated failure; if the model's false-flag rate
+differs between the two pools, that difference is the
+cross-context cascade phenomenon $\Delta$ formalised in
+\S\ref{sec:model}.
+
+\section{A Hierarchical SDT--IRT}
+\label{sec:model}
+
+We build the model in three steps, each adding one parameter family
+for one named purpose. The smallest, M1, treats per-flag accuracy as
+the response and is sufficient for Q1 and Q3 on accuracy. The middle
+step, M2, switches to an SDT likelihood and adds a per-model criterion,
+separating detection from operating point. The full model, M3, adds
+the per-model cascade $\Delta_m$ identified by Stratum~C. All three
+share the hierarchical $\alpha + \delta$ detection-ability parameterisation
+below.
+
+\paragraph{Hierarchical detection ability (shared across M1--M3).}
+For model $m$ and subtype $c$,
+\begin{equation}
+\theta^{\text{det}}_{m,c} = \alpha_m + \delta_{m,c},
+\quad \alpha_m \sim \mathcal{N}(0, \tau_\alpha^2),
+\quad \delta_{m,c} \sim \mathcal{N}(0, \sigma_c^2),
+\quad \sigma_c \sim \mathrm{Half\text{-}\mathcal{N}}(s_0),
+\label{eq:hier}
+\end{equation}
+with sum-to-zero constraints over models on $\alpha$ and over models on
+each row of $\delta$ for identifiability. The model-level scalar
+$\alpha_m$ is the headline leaderboard entry. The subtype deviation
+$\delta_{m,c}$ captures per-subtype strength, and the half-normal
+$\sigma_c$ adapts to how much per-subtype variation is in the data:
+when subtype effects are genuinely absent, $\sigma_c \to 0$ and the
+model collapses to a pooled-scalar baseline. The partial pooling cuts
+per-subtype recall posterior SD by 30--50\% relative to per-subtype
+independent estimates in the modest data regimes typical of
+pre-deployment (\S\ref{sec:e3}). Per-subtype item parameters
+$a_c > 0$ and $b_c \in \mathbb{R}$ play the standard 2PL roles of
+discrimination and difficulty.
+
+\paragraph{M1 --- hierarchical multidim 2PL on accuracy.}
+For each $(m,i,c)$, M1 models the flag as Bernoulli with success
+probability
+\(
+\sigma\bigl(a_c(\theta^{\text{det}}_{m,c} - b_c)\bigr)
+\)
+on positives ($c \in Y_i$) and $1$ minus the same expression on
+negatives. M1 has no notion of criterion or of negative-context;
+positives and negatives share the same logit. M1 thus answers Q1 and
+Q3 on \emph{accuracy} but cannot separate a high-recall trigger-happy
+model from a low-recall conservative one.
+
+\paragraph{M2 --- two-channel SDT--IRT.}
+M2 switches from an accuracy likelihood to a signal-detection-theory
+likelihood with explicit positive and negative channels, and adds a
+per-model scalar criterion $\theta^{\text{crit}}_m$:
+\begin{equation}
+\begin{aligned}
+P(y_{m,i,c} = 1 \mid c \in Y_i)
+  &= \sigma\!\big( a_c(\theta^{\text{det}}_{m,c} - b_c)
+       - \theta^{\text{crit}}_m \big), \\
+P(y_{m,i,c} = 1 \mid c \notin Y_i)
+  &= \sigma\!\big( -\theta^{\text{crit}}_m - b_{\text{neg},c} \big),
+\end{aligned}
+\label{eq:m2}
+\end{equation}
+where $b_{\text{neg},c}$ is a per-subtype clean-pool false-alarm
+baseline and the criterion enters with opposite signs on the two
+channels (cautious models, $\theta^{\text{crit}}_m > 0$, have lower
+recall \emph{and} lower FPR). Per-subtype recall and clean-pool FPR
+become separate posterior quantities:
+\(
+r_{m,c} = \sigma\bigl(a_c(\theta^{\text{det}}_{m,c} - b_c) - \theta^{\text{crit}}_m\bigr),
+\)
+\(
+f_{m,c} = \sigma\bigl(-\theta^{\text{crit}}_m - b_{\text{neg},c}\bigr).
+\)
+F1 is no longer a parameter --- it is a derived quantity, recoverable
+at any chosen prevalence (see Eq.~\ref{eq:f1} below). M2 still treats
+clean negatives and other-error negatives as exchangeable.
+
+\paragraph{M3 --- cascade-augmented SDT--IRT.}
+M3 distinguishes the two negative pools by adding a per-model shift
+$\Delta_m$ on other-error negatives:
+\begin{equation}
+P(y_{m,i,c} = 1 \mid c \notin Y_i,\, Y_i \ne \emptyset)
+  = \sigma\!\big( -\theta^{\text{crit}}_m - b_{\text{neg},c} + \Delta_m \big),
+\label{eq:m3}
+\end{equation}
+leaving the positive channel and clean-negative channel of M2 unchanged.
+The likelihood thus has three cells per $(m,i,c)$ rather than two.
+$\Delta_m$ has a sum-to-zero prior across models and is the per-model
+cascade-hallucination parameter; it requires Stratum~C to be identified.
+Posterior inference is by HMC (NUTS in PyMC); we use target accept
+$0.9$ and two chains. To decide which family the data support, we
+compare M1, M2, and M3 by the Widely Applicable Information Criterion
+(WAIC)~\citep{vehtari2017waic}, which estimates a model's expected
+out-of-sample log-predictive density and penalises it by the effective
+number of parameters; lower is better. WAIC is appropriate here
+because each successive model is strictly more flexible and so always
+improves in-sample fit; what we want to know is whether the added
+family pays for itself in predictive performance, with differences
+large relative to their standard error read as strong evidence for the
+lower-WAIC model. A glossary of every symbol with sign conventions
+is given in Appendix~\ref{app:params}.
+
+\paragraph{Deriving F1 from M2 or M3.}
+Given a deployment prevalence $\pi_c$ for subtype $c$, per-subtype F1
+is
+\begin{equation}
+\mathrm{F1}_{m,c}(\pi_c)
+  \;=\; \frac{2 \pi_c\, r_{m,c}}{\pi_c\, (r_{m,c} + 1) + (1 - \pi_c)\, f_{m,c}}.
+\label{eq:f1}
+\end{equation}
+Drawing posterior samples of $(\theta^{\text{det}}_{m,c},
+\theta^{\text{crit}}_m, a_c, b_c, b_{\text{neg},c})$ and pushing each
+through (\ref{eq:f1}) yields a posterior over F1 at any chosen $\pi_c$,
+with credible intervals propagating naturally. The same posterior
+yields counterfactual recall at any fixed cross-model FPR
+$f^\star$: solve $\sigma(-\theta^{\text{crit*}}_{m,c} - b_{\text{neg},c})
+= f^\star$ for the criterion shift that would put model $m$ at FPR
+$f^\star$, then evaluate recall at that shifted criterion. We use
+recall at $f^\star = 5\%$ as the headline cross-model metric.
+
+\begin{table}[h]
+\centering
+\small
+\caption{What each nested model can answer. {\color{teal}\checkmark} = supported, ${-}$ = unsupported.}
+\label{tab:model-capability}
+\begin{tabular}{l ccc}
+\toprule
+Capability & M1 (hier 2PL) & M2 (+criterion) & M3 (+cascade) \\
+\midrule
+Q1 (any-failure detection)                  & {\color{teal}\checkmark} (accuracy)        & {\color{teal}\checkmark} (recall, FPR)  & {\color{teal}\checkmark} \\
+Q2 (subtype identification)                 & {\color{teal}\checkmark} (confusion matrix)$^\dagger$ & {\color{teal}\checkmark} & {\color{teal}\checkmark} \\
+Q3 (per-subtype detection ability)          & {\color{teal}\checkmark} (accuracy)        & {\color{teal}\checkmark} (recall, FPR)  & {\color{teal}\checkmark} \\
+\midrule
+Separates detection from criterion           & ${-}$        & {\color{teal}\checkmark}            & {\color{teal}\checkmark} \\
+F1 at any chosen prevalence $\pi$            & via recall only & {\color{teal}\checkmark}        & {\color{teal}\checkmark} \\
+Counterfactual recall at fixed FPR           & ${-}$        & {\color{teal}\checkmark}            & {\color{teal}\checkmark} \\
+Detects cross-context cascade $\Delta_m$     & ${-}$        & ${-}$               & {\color{teal}\checkmark} \\
+\midrule
+Strata needed                                & A, B         & A, B                & A, B, C \\
+Additional parameters per model (over M1)    & ---          & $+1$ ($\theta^{\text{crit}}_m$) & $+2$ ($\theta^{\text{crit}}_m, \Delta_m$) \\
+\bottomrule
+\multicolumn{4}{l}{\footnotesize $^\dagger$Q2 is computed from the confusion matrix of per-(item, subtype) flags;}\\
+\multicolumn{4}{l}{\footnotesize the latent-variable model does not parameterize the confusion matrix directly.}
+\end{tabular}
+\end{table}
+
+Why fit the model at all, instead of reading per-subtype empirical F1
+off the benchmark directly? Empirical F1 is auditable and
+assumption-light, but it locks the benchmark prevalence into the
+metric, returns point estimates with no credible intervals, and
+confounds criterion with detection ability. The SDT--IRT decomposes
+all three, supports counterfactual F1 at any $\pi$, propagates
+credible intervals onto every derived quantity, and pools per-subtype
+data through the hierarchical $\alpha + \delta$ prior --- a
+reduction in per-subtype recall posterior SD of 30--50\% in the modest
+data regimes of \S\ref{sec:e3}. We therefore recommend reporting
+\emph{both}: empirical F1 as the audit number, SDT--IRT-derived F1
+with credible intervals as the analysis.
+
+\section{Simulation Experiments}
+\label{sec:sim}
+
+The four experiments below operate on synthetic ground-truth abilities
+and synthetic flag tensors generated under the M3 data-generating
+process. They calibrate the model's operating envelope before the
+external validation of \S\ref{sec:chestxray}. Headline numbers come
+from the quickstart sweep; the full sweep
+(\texttt{scripts/run\_all.py}) uses larger sample counts but the
+qualitative conclusions are the same. Hyperparameter ranges are in
+Appendix~\ref{app:impl}.
+
+\subsection{E1: F1's prevalence dependence}
+\label{sec:e1}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.7\linewidth]{fig_e1_f1_prevalence.png}
+\caption{F1 as a function of positive prevalence $\pi$ at fixed
+(recall, FPR) for three model profiles. The lab-stream prevalence
+$\pi \approx 5\%$ (vertical line) reorders the three models relative
+to the $\pi = 50\%$ ranking: the high-precision-tight model dominates
+at small $\pi$ while the high-recall-loose model dominates at large
+$\pi$.}
+\label{fig:e1}
+\end{figure}
+
+Figure~\ref{fig:e1} evaluates (\ref{eq:f1}) on three models spanning
+the (recall, FPR) plane. At $\pi = 0.5$ the three models achieve
+F1~$\approx 0.78, 0.78, 0.65$ in roughly that order. At $\pi = 0.05$
+(the realistic lab-stream prevalence) the same models achieve
+F1~$\approx 0.24, 0.41, 0.53$, \emph{reversing} the ranking. The
+high-precision-tight model (R=0.50, F=0.02) is operationally the
+right choice for a low-prevalence deployment despite being last at
+50/50; F1 from a balanced benchmark would direct the wrong choice.
+\emph{Implication for reporting:} F1 should be anchored to the
+deployment prevalence, or to a range of prevalences. The SDT--IRT
+supports this directly by exposing $\pi$ as a parameter of
+(\ref{eq:f1}).
+
+\subsection{E2: F1's criterion confound}
+\label{sec:e2}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_e2_f1_confound.png}
+\caption{Four archetype models at the corners of (high/low detection
+$\times$ cautious/aggressive criterion). (a)~Native (FPR, recall);
+within each colour the cautious variant (hatched square) has lower
+FPR and lower recall. (b)~Empirical macro-F1 at benchmark prevalence
+spreads the four apart largely by criterion. (c)~Counterfactual
+SDT--IRT recall at 5\% FPR correctly equates within-colour pairs
+(same detection ability) and ranks across colours (different
+detection ability).}
+\label{fig:e2}
+\end{figure}
+
+The four archetypes of Figure~\ref{fig:e2} were drawn with detection
+$\alpha \in \{+1, -1\}$ paired with criterion
+$\theta^{\text{crit}} \in \{+1, -1\}$, so that each (detection,
+criterion) pair appears once. By construction the two ``eagle''
+variants have the same detection ability and differ only in criterion.
+Empirical macro-F1 nevertheless ranks the four apart and, on this
+quickstart, rates the eagle-cautious model close to the
+weak-aggressive model despite $5\times$ more detection ability.
+Counterfactual recall at 5\% FPR --- the criterion-shifted comparison
+--- correctly groups the two eagle variants together and the two weak
+variants together. \emph{Implication for reporting:} use SDT--IRT
+counterfactual recall at a fixed cross-model FPR as the headline
+cross-model metric, and treat F1 as a deployment-side number that
+must be anchored to a specific prevalence.
+
+\subsection{E3: sample-size planning for Strata~A and~B}
+\label{sec:e3}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_e3_sample_size.png}
+\caption{Empirical standard error of per-subtype recall (left) and
+clean-pool FPR (right) as a function of B-stratum size per subtype
+($y$-axis) and A-stratum size ($x$-axis), over $R=20$ response
+replications under a fixed item bank. Recall SE depends on B size;
+FPR SE depends on A size.}
+\label{fig:e3}
+\end{figure}
+
+Figure~\ref{fig:e3} shows that per-subtype recall SE drops cleanly
+with B-stratum size: at $n_{\text{single}} = 10$ per subtype, SE
+$\approx 0.035$; at $n_{\text{single}} = 80$ per subtype, SE
+$\approx 0.017$, roughly halving as $n$ quadruples (the $1/\sqrt{n}$
+law). Clean-pool FPR SE behaves analogously with $n_{\text{clean}}$.
+These are \emph{empirical} SEs from independent response realisations
+on a fixed bank; SDT--IRT hierarchical pooling further reduces
+posterior SD on recall by 30--50\% in this regime. \emph{Implication
+for budgeting:} for target SE $\sim 0.05$ on per-subtype recall using
+empirical metrics alone, $n_{\text{single}} \geq 20$ per subtype
+suffices; with SDT--IRT pooling the same target requires
+$n_{\text{single}} \approx 10$--$15$. For FPR SE $\sim 0.02$,
+$n_{\text{clean}} \geq 160$ is needed empirically; with pooling,
+$\sim 80$.
+
+\subsection{E4: power to detect cascade hallucination}
+\label{sec:e4}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_e4_cascade_power.png}
+\caption{Recovery of cascade-shift $\Delta_m$ as a function of
+multi-error pool size. (a)~Kendall's $\tau$ between true and estimated
+cascade ranking; the $\tau = 0.8$ target is crossed by $n_{\text{multi}}
+\approx 45$. (b)~Posterior SD of $\Delta_m$, roughly flat across the
+range tested.}
+\label{fig:e4}
+\end{figure}
+
+Figure~\ref{fig:e4} shows that ranking models by cascade tendency
+requires a meaningfully large Stratum~C: at $n_{\text{multi}} = 15$
+items, Kendall's $\tau$ between true and estimated cascade ranking is
+$0.67$; at $n_{\text{multi}} = 45$ items, $\tau = 1.0$. The posterior
+SD of $\Delta_m$ stabilises near $0.1$, small enough to support
+credible-interval reporting on per-model cascade tendency.
+\emph{Implication for budgeting:} include at least $\sim 40$
+multi-failure items in Stratum~C if cascade is to be reported as a
+quantitative per-model diagnostic; $\sim 15$ is enough only for a
+coarse yes/no distinction.
+
+\subsection{Allocating the sample budget across strata}
+\label{sec:budget}
+
+E1--E4 motivate the stratification but say little about \emph{how to
+trade off} A, B, and C at a fixed total budget. The model makes the
+mapping explicit: each stratum informs a distinct group of parameters.
+Stratum~A is the only data the model has for the clean-pool false-alarm
+baseline $b_{\text{neg},c}$, so the posterior SD of clean-pool FPR is
+governed almost entirely by $n_{\text{clean}}$. Stratum~B (combined
+with the positives in Stratum~C) is the only data for the per-subtype
+detection ability $\theta^{\text{det}}_{m,c}$ and the per-subtype item
+parameters $a_c, b_c$, so the posterior SD of per-subtype recall is
+governed by $\sum_c n_{\text{positive},c}$ together with the
+hierarchical pooling of \S\ref{sec:e3}. Stratum~C is the only data
+that distinguishes clean negatives from other-error negatives and so
+is the only data that identifies the cascade $\Delta_m$. Reallocating
+items between strata therefore shifts which posterior SD is tightest,
+\emph{not} the overall information content: shrinking~A widens FPR
+credible intervals (which propagates into F1 at any prevalence via
+(\ref{eq:f1})); shrinking~B widens per-subtype recall and so widens
+F1 and counterfactual recall at fixed FPR; shrinking~C collapses
+$\Delta_m$ onto the prior and disables the cross-context cascade
+diagnostic. A useful heuristic from E3--E4 is to set
+$n_{\text{clean}} \approx 80$--$160$ (target FPR SE $\sim 0.02$),
+$n_{\text{single}}/C \approx 10$--$30$ per subtype (target per-subtype
+recall SE $\sim 0.05$ with hierarchical pooling), and
+$n_{\text{multi}} \approx 40$ (target Kendall's $\tau \ge 0.8$ on
+cascade ranking); the protocol of \S\ref{sec:protocol} instantiates
+this allocation at $100/180/40$ on a total budget of $\sim 320$ items.
+
+\section{Validation on Real Predictions: NIH ChestX-ray14}
+\label{sec:chestxray}
+
+\subsection{Dataset and experimental pipeline}
+\label{sec:chestxray-setup}
+
+To check the full pipeline on a real public benchmark whose label
+structure matches the success-vs-multi-failure form we have been
+analysing, we use NIH ChestX-ray14~\citep{wang2017chestxray}, a
+multi-label dataset of 112{,}120 chest radiographs annotated for 14
+thoracic disease subtypes plus a privileged ``No Finding'' class. Each
+image carries a binary indicator per disease, and roughly half the
+diseased images carry more than one disease simultaneously, so the
+dataset natively contains Strata~A ($\sim 54\%$ of images, ``No
+Finding''), B (single disease), and C (multiple co-occurring diseases).
+We selected ChestX-ray14 over POPE-family hallucination
+benchmarks~\citep{pope2023, wang2023amber, sun2023mmhalbench,
+guan2023hallusionbench} because those are predominantly binary
+single-class tasks, whereas our framework specifically targets
+multi-subtype outputs in which a per-input flag tensor is observed.
+
+We stratified-sampled 676 NIH ChestX-ray14 images into Stratum~A
+($n = 200$), Stratum~B ($n = 396$, $\sim 30$ items per disease),
+and Stratum~C ($n = 80$ multi-disease items), then ran eight
+publicly-available TorchXrayVision pretrained chest-x-ray classifiers
+on these images locally. The eight models are six DenseNet-121
+variants differing in training source (\texttt{all} = union of NIH +
+CheXpert + MIMIC + PadChest, \texttt{nih}, \texttt{chex},
+\texttt{pc} = PadChest, \texttt{mimic\_ch} and \texttt{mimic\_nb}),
+a ResNet-50 trained at $512\times 512$ input, and a DenseNet-121
+RSNA-pneumonia head. Each model emits a 14-dimensional probability
+vector per image, thresholded at $0.5$ to obtain the per-(model,
+image, disease) flag tensor; the resulting flag tensor has shape
+$(8, 676, 14)$.
+
+We fit M1, M2, and M3 sequentially on the same flag tensor with PyMC
+NUTS (2 chains, 200 draws after 200 tune) and computed WAIC for each;
+total fit time is $\sim 5$ minutes per model on CPU after the
+$\sim 45$ minutes of inference. The full inference output is cached
+in \texttt{results/e5\_chestxray\_real\_inference.npz} so subsequent
+re-fits require no re-inference.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_e5_chestxray.png}
+\caption{Results on NIH ChestX-ray14 with eight TorchXrayVision
+classifiers ($I = 676$, $C = 14$, $M = 8$). (a)~Empirical macro-F1
+(blue) versus SDT--IRT counterfactual recall at 5\% FPR (red); the
+two agree on the top three DenseNets but disagree below that.
+(b)~Per-model cascade estimate $\hat{\Delta}_m$ from M3: six of
+eight models have positive cascade
+$\hat{\Delta}_m \in [0.27, 0.87]$; the ResNet-50 outlier
+($\hat{\Delta} = -4.10$) reflects a $224/512$ input-resolution
+mismatch (the model almost never flags), and the RSNA-pneumonia
+head shows moderate cascade ($\hat{\Delta} = 0.45$) with a very
+cautious criterion ($\hat{\theta}^{\text{crit}} = +1.81$).}
+\label{fig:e5}
+\end{figure}
+
+\subsection{Results and analysis}
+\label{sec:chestxray-results}
+
+\paragraph{Model selection: the data prefer M3.}
+The three-way WAIC comparison gives
+$\text{WAIC}_{\text{M1}} = 113{,}853$,
+$\text{WAIC}_{\text{M2}} = 67{,}319$,
+$\text{WAIC}_{\text{M3}} = 66{,}315$. The criterion family
+(M1$\to$M2) accounts for the dominant improvement
+($\Delta\text{WAIC} = 46{,}534$), reflecting the wide spread of
+native operating points across the eight CheXNet variants. The
+cascade family (M2$\to$M3) adds a further
+$\Delta\text{WAIC} = 1{,}004$, far above its standard error, and
+hence strong predictive evidence that cross-context cascade is a
+real, recoverable per-model characteristic of these classifiers.
+
+\paragraph{Cascade is pervasive across pretrained chest-x-ray
+classifiers.} Six of eight models have estimated cascade
+$\hat{\Delta}_m \in [0.27, 0.87]$ at $I = 676$. The largest values
+are the multi-source \texttt{all} variant ($\hat{\Delta} = 0.87$)
+and the single-source \texttt{nih} variant ($\hat{\Delta} = 0.83$);
+the smallest are the two MIMIC variants ($\hat{\Delta} = 0.27,
+0.32$). To our knowledge, no prior chest-x-ray evaluation work has
+quantified this per-model tendency to over-flag one disease when an
+unrelated disease is present in the image.
+
+\paragraph{F1 and counterfactual recall agree at the top but disagree
+in the middle.} Empirical macro-F1 and SDT--IRT counterfactual recall
+at 5\% FPR rank \texttt{densenet121-res224-all} (F1 = $0.22$,
+recall@5\%FPR = $0.35$) $>$ \texttt{nih} (0.18, 0.31) $>$
+\texttt{pc} (0.16, 0.29) at the top. Below the top three the
+rankings diverge: F1 places \texttt{chex} (0.15) above the MIMIC
+variants (0.14), while recall@5\%FPR places the MIMIC variants
+($0.21$ each) marginally above \texttt{chex} ($0.20$). The mid-tier
+disagreement is small in absolute magnitude but structurally is the
+criterion-confound effect predicted by E2: \texttt{chex} has lower
+native FPR ($0.21$ vs.\ $0.31$--$0.35$ for MIMIC), which inflates
+its F1 at the benchmark prevalence, and recall at a fixed
+cross-model 5\% FPR removes that advantage.
+
+\paragraph{M3 separates ``broken'' from ``out of scope.''} F1
+collapses two distinct failure modes into a single low number.
+The ResNet-50 has $\hat{\Delta} = -4.10$ (almost never flags,
+after an input-resolution mismatch), while the RSNA-pneumonia
+head has criterion $\hat{\theta}^{\text{crit}} = +1.81$ (a
+single-disease head sensibly defaulting to ``no'' for the other
+13 diseases). Both look like F1 failures by an empirical reading;
+the SDT--IRT diagnoses them as different problems --- operationally
+broken in the first case, narrow but well-calibrated in the second.
+We use recall at 5\% FPR in panel~(a) of Figure~\ref{fig:e5} as a
+balance between clinical relevance and ranking stability: the
+top-ranked model is stable across 1\%, 5\%, and 10\% FPR, the
+top-three ordering is stable at 5\% and 10\% but reorders at 1\%
+(where \texttt{chex}, the lowest-native-FPR variant, climbs in
+because it loses the least recall under a very conservative
+criterion shift).
+
+\section{Application: A Lab-Automation Error-Detection Protocol}
+\label{sec:protocol}
+
+Combining the budget heuristic of \S\ref{sec:budget} with the
+chest-x-ray validation yields a concrete protocol for the planned VLM
+benchmark in biomedical lab automation~\citep{lan2025autobio}:
+$\sim 320$ items split as $\sim 100$ Stratum-A clean videos, $\sim
+180$ Stratum-B single-error videos ($\sim 30$ per subtype across the
+six AutoBio primitives), and $\sim 40$ Stratum-C multi-error videos
+of 2--3 operationally plausible co-occurring subtypes (e.g.\
+cap-open $+$ contamination). Each VLM is queried with one binary
+``is there a $\{$subtype$\}$ error?'' per (video, subtype) pair
+($\sim$1{,}900 queries per VLM at $C = 6$). Fit M3 on the resulting
+flag tensor and report, per VLM and per subtype: SDT--IRT recall,
+clean-pool FPR, cascade $\hat{\Delta}_m$, counterfactual recall at
+5\% FPR (headline), SDT--IRT F1 at the deployment prevalence, and
+empirical F1 as the audit number --- all with posterior credible
+intervals.
+
+\section{Discussion and Conclusion}
+
+AI evaluation on success-vs-multi-failure tasks needs a likelihood
+model rather than a metric: F1 entangles detection ability, criterion,
+and prevalence, and conceals cross-context cascade entirely. The
+SDT--IRT presented here separates the four quantities, fits in minutes
+at pre-deployment scales, and gives credible intervals on every derived
+reporting number. The pipeline exercised on real NIH~ChestX-ray14
+predictions is the analysis half of the planned VLM lab-automation
+benchmark; the data half is the protocol of \S\ref{sec:protocol}.
+\emph{Limitations.} The model assumes subtype-conditional independence
+given the latent parameters, single per-subtype discrimination and
+difficulty, and a logistic link; a pilot of the planned benchmark will
+be needed to stress these assumptions, and stratified hard negatives
+plus per-item random effects are natural follow-ons.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+
+\section{Implementation Details}
+\label{app:impl}
+
+All code --- the simulation generators (A/B/C strata, four-cell
+SDT--IRT data-generating process, cascade hallucination), the SDT--IRT
+estimator in PyMC with a selectable \texttt{fit\_mode} argument
+(\texttt{M1}, \texttt{M2}, \texttt{M3}), the pointwise log-likelihood
+machinery for WAIC, the five
+experiment drivers, and the chest-x-ray validation pipeline --- is
+available at \url{\coderepo}. Dependencies are pinned in
+\texttt{requirements.txt}. A one-command quickstart
+(\texttt{scripts/quickstart.py}) regenerates every figure from a fresh
+checkout; the chest-x-ray validation uses cached real-classifier
+inference at \texttt{results/e5\_chestxray\_real\_inference.npz}. PyMC
+NUTS runs use target accept $0.9$ and two chains; quickstart numbers
+use $\sim 150$ draws after $\sim 150$ tune, full sweep uses $\sim 500$
+draws.
+
+\section{Summary of Questions and Recommended Metrics}
+
+\begin{tabular}{lll}
+\toprule
+Question & Positive class & Recommended metric \\
+\midrule
+Q1 (any failure)    & $|Y_i| > 0$ & recall, clean-pool FPR, F1 at $\pi$ \\
+Q2 (subtype ID)     & per-subtype, conditional on flag & per-class F1 from confusion matrix \\
+Q3 (per-subtype detection) & $c \in Y_i$ & recall$_c$, FPR$_c^{\text{clean}}$, F1$_c$ at $\pi_c$, recall@5\%FPR \\
+\bottomrule
+\end{tabular}
+
+\section{Parameter Glossary for M3}
+\label{app:params}
+
+\begin{table}[h]
+\centering\small
+\caption{Sign conventions for M3. Positive $\theta^{\text{crit}}$
+means \emph{cautious} (less likely to flag); positive $\Delta$ means
+cascade hallucination is present (model is more likely to false-flag
+$c$ when some other subtype is present in the same input).}
+\label{tab:param-glossary}
+\begin{tabular}{lll}
+\toprule
+Symbol & Range & Intuitive meaning \\
+\midrule
+$\alpha_m$               & sum-to-zero, $\mathbb{R}$ & Overall detection ability of model $m$ (headline leaderboard). \\
+$\delta_{m,c}$           & sum-to-zero per $c$       & Per-subtype deviation: model $m$ is unusually strong ($+$) or weak ($-$) on $c$. \\
+$\theta^{\text{det}}_{m,c}$ & $= \alpha_m + \delta_{m,c}$ & Total per-subtype detection ability of model $m$. \\
+$a_c$                    & $> 0$                     & Discrimination of subtype $c$. \\
+$b_c$                    & $\mathbb{R}$              & Difficulty of detecting subtype $c$ when truly present. \\
+$\theta^{\text{crit}}_m$ & sum-to-zero, $\mathbb{R}$ & Decision criterion: $+$ = cautious, $-$ = trigger-happy. \\
+$b_{\text{neg},c}$       & $\mathbb{R}$              & Per-subtype clean-pool false-alarm baseline. \\
+$\Delta_m$               & sum-to-zero, $\mathbb{R}$ & Cascade: extra false-flag tendency on items where some \emph{other} subtype is present. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
